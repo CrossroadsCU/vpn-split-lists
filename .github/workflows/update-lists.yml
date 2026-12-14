@@ -1,0 +1,37 @@
+name: Update split-tunnel IP lists
+on:
+  schedule:
+    - cron: '15 6 * * *'   # daily UTC time
+  workflow_dispatch: {}      # manual "Run workflow" button
+permissions:
+  contents: write
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build lists
+        run: |
+          set -euo pipefail
+          mkdir -p lists tmp
+          # Microsoft 365: Optimize category only (Microsoft's guidance for split tunnel), IPv4
+          curl -fsS "https://endpoints.office.com/endpoints/worldwide?clientrequestid=$(uuidgen)&noipv6=true" \
+            | jq -r '.[] | select(.category=="Optimize") | .ips[]?' | sort -uV > tmp/microsoft.txt
+          # Zoom: published plain-text list
+          curl -fsS https://assets.zoom.us/docs/ipranges/Zoom.txt | grep -E '^[0-9.]+/[0-9]+' | sort -uV > tmp/zoom.txt
+          # Google: all Google-owned IPv4 (broad, see notes)
+          curl -fsS https://www.gstatic.com/ipranges/goog.json \
+            | jq -r '.prefixes[].ipv4Prefix // empty' | sort -uV > tmp/google.txt
+          # Sanity check: never replace a good list with an empty or truncated one
+          for f in microsoft zoom google; do
+            n=$(wc -l < tmp/$f.txt)
+            [ "$n" -ge 5 ] || { echo "$f only has $n lines, aborting"; exit 1; }
+            mv tmp/$f.txt lists/$f.txt
+          done
+      - name: Commit if changed
+        run: |
+          git config user.name "ip-list-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add lists/
+          git diff --cached --quiet || git commit -m "Update IP lists $(date -u +%F)"
+          git push
