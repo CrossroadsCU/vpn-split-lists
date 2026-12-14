@@ -71,7 +71,7 @@ jobs:
           #    .ips and are skipped automatically by .ips[]?
           #    Ranges already listed under Optimize are removed to avoid duplicates.
           ms_allow=$(jq -r '.[] | select(.category=="Allow") | .ips[]?' <<<"$ms_json" \
-            | sort -uV | comm -23 - <(sort -u <<<"$ms_opt") | sort -uV)
+            | grep -vxFf <(printf '%s\n' "$ms_opt") | sort -uV || true)
 
           # --- Zoom source --------------------------------------------------------
           # 3. Meetings-only list (excludes Zoom Phone, Contact Center, etc.).
