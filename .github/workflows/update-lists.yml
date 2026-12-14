@@ -7,16 +7,18 @@
 #   Improves Teams/Zoom/Meet quality and reduces load on the FortiGate.
 #
 # HOW IT IS USED
-#   This workflow builds lists/split-exclude.txt daily. The FortiGate pulls the
-#   file's raw URL as an External Connector (Security Fabric > External
-#   Connectors > IP Address), and that feed is referenced in the VPN
-#   split-tunnel EXCLUDE setting.
+#   The FortiGate (SaskTel-managed 70G) holds a STATIC copy of this list in the
+#   IPsec dial-up split-tunnel exclude setting. This workflow rebuilds
+#   lists/split-exclude.txt daily and, when any IP range changes, opens a
+#   GitHub Issue listing what was added/removed so the change can be sent to
+#   SaskTel. GitHub emails the issue to the assignee.
 #
 # SECTIONS IN THE OUTPUT FILE
 #   1. Microsoft 365 Optimize - Teams media, Exchange Online, SharePoint/OneDrive.
-#                               Microsoft's recommended VPN bypass set.
 #   2. Microsoft 365 Allow    - Entra ID sign-in, other Exchange/SharePoint/Teams,
 #                               Office apps. Only entries that publish IPs.
+#                               Included on purpose so remote sign-ins show the
+#                               user's own IP, not a Crossroads IP, in Entra.
 #   3. Zoom Meetings          - Zoom meeting/video ranges only.
 #   4. Google Meet            - STATIC list; Google publishes no feed for Meet.
 #
@@ -29,11 +31,13 @@
 #   - If any source is down or returns junk, the sanity checks fail the run and
 #     the previous good file stays in place. Failed runs email the repo owner.
 #   - Manual run: Actions tab > "Update split-tunnel IP list" > Run workflow.
-#   - Commit history on lists/split-exclude.txt shows when IPs changed.
+#   - Commit history and Issues show when IPs changed.
+#   - Repo is PUBLIC: issues are public. Don't add internal notes to them.
 #
 # ROLLBACK
-#   Remove the exclude setting (or the feed) from the VPN portal/phase1 on the
-#   FortiGate. Clients return to full tunnel on next connect.
+#   Workflow: revert this file to a previous commit.
+#   VPN: have SaskTel remove the exclude setting from the IPsec phase1.
+#   Clients return to full tunnel on next connect.
 # =============================================================================
 name: Update split-tunnel IP list
 
@@ -43,7 +47,8 @@ on:
   workflow_dispatch: {}      # Allows manual runs from the Actions tab
 
 permissions:
-  contents: write            # Needed to commit the updated list back to the repo
+  contents: write            # Commit the updated list back to the repo
+  issues: write              # Open an issue when IP ranges change
 
 jobs:
   update:
@@ -69,7 +74,7 @@ jobs:
           # 2. Allow: Microsoft-dedicated but less latency-sensitive (includes
           #    Entra ID / login.microsoftonline.com). URL-only entries have no
           #    .ips and are skipped automatically by .ips[]?
-          #    Ranges already listed under Optimize are removed to avoid duplicates.
+          #    grep -vxFf drops ranges already listed under Optimize (exact match).
           ms_allow=$(jq -r '.[] | select(.category=="Allow") | .ips[]?' <<<"$ms_json" \
             | grep -vxFf <(printf '%s\n' "$ms_opt") | sort -uV || true)
 
@@ -109,16 +114,46 @@ jobs:
           mv "$out" lists/split-exclude.txt
 
       - name: Commit if changed
+        id: commit
         run: |
+          set -euo pipefail
           git config user.name "ip-list-bot"
           git config user.email "actions@users.noreply.github.com"
           git add lists/
-          # Commit only when the list contents actually changed
           if git diff --cached --quiet; then
             echo "No IP changes; nothing to commit."
-          else
-            git commit -m "Update split-exclude list $(date -u +%F)"
-            # Rebase onto anything pushed while this run was working, then push
-            git pull --rebase origin main
-            git push
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          # Capture added/removed ranges (ignore comment lines) for the issue body
+          added=$(git diff --cached -U0 lists/split-exclude.txt | grep -E '^\+[0-9]' | sed 's/^+//' || true)
+          removed=$(git diff --cached -U0 lists/split-exclude.txt | grep -E '^-[0-9]' | sed 's/^-//' || true)
+          total=$(grep -cE '^[0-9]' lists/split-exclude.txt)
+          {
+            echo "The split-tunnel exclude list changed. Send the updated ranges to SaskTel for the FortiGate."
+            echo
+            echo "### Added ($(grep -c . <<<"$added" || true))"
+            echo '```'; echo "${added:-none}"; echo '```'
+            echo "### Removed ($(grep -c . <<<"$removed" || true))"
+            echo '```'; echo "${removed:-none}"; echo '```'
+            echo "Total ranges now: $total"
+            echo
+            echo "Full list: [lists/split-exclude.txt](../blob/main/lists/split-exclude.txt)"
+          } > /tmp/issue.md
+
+          git commit -m "Update split-exclude list $(date -u +%F)"
+          # Rebase onto anything pushed while this run was working, then push
+          git pull --rebase origin main
+          git push
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Open issue for the change
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}   # Built-in token; needs issues: write above
+        run: |
+          gh issue create \
+            --title "Split-tunnel list changed $(date -u +%F)" \
+            --body-file /tmp/issue.md \
+            --assignee Bryan-CCU
