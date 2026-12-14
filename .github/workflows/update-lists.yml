@@ -1,37 +1,122 @@
-name: Update split-tunnel IP lists
+# =============================================================================
+# Update VPN split-tunnel exclude list
+# -----------------------------------------------------------------------------
+# PURPOSE
+#   Remote-access VPN is full tunnel EXCEPT real-time collaboration and
+#   Microsoft 365 traffic, which goes direct from the user's connection.
+#   Improves Teams/Zoom/Meet quality and reduces load on the FortiGate.
+#
+# HOW IT IS USED
+#   This workflow builds lists/split-exclude.txt daily. The FortiGate pulls the
+#   file's raw URL as an External Connector (Security Fabric > External
+#   Connectors > IP Address), and that feed is referenced in the VPN
+#   split-tunnel EXCLUDE setting.
+#
+# SECTIONS IN THE OUTPUT FILE
+#   1. Microsoft 365 Optimize - Teams media, Exchange Online, SharePoint/OneDrive.
+#                               Microsoft's recommended VPN bypass set.
+#   2. Microsoft 365 Allow    - Entra ID sign-in, other Exchange/SharePoint/Teams,
+#                               Office apps. Only entries that publish IPs.
+#   3. Zoom Meetings          - Zoom meeting/video ranges only.
+#   4. Google Meet            - STATIC list; Google publishes no feed for Meet.
+#
+#   Microsoft "Default" category is intentionally excluded: mostly URL-only,
+#   shared CDN/third-party hosts that must stay in the tunnel.
+#
+# MAINTENANCE
+#   - Google Meet ranges are HARD-CODED. Check them against Google Workspace
+#     Admin Help, "Prepare your network for Meet", at least quarterly.
+#   - If any source is down or returns junk, the sanity checks fail the run and
+#     the previous good file stays in place. Failed runs email the repo owner.
+#   - Manual run: Actions tab > "Update split-tunnel IP list" > Run workflow.
+#   - Commit history on lists/split-exclude.txt shows when IPs changed.
+#
+# ROLLBACK
+#   Remove the exclude setting (or the feed) from the VPN portal/phase1 on the
+#   FortiGate. Clients return to full tunnel on next connect.
+# =============================================================================
+name: Update split-tunnel IP list
+
 on:
   schedule:
-    - cron: '15 6 * * *'   # daily UTC time
-  workflow_dispatch: {}      # manual "Run workflow" button
+    - cron: '17 9 * * *'   # Daily 09:17 UTC = 03:17 Saskatchewan (no DST)
+  workflow_dispatch: {}      # Allows manual runs from the Actions tab
+
 permissions:
-  contents: write
+  contents: write            # Needed to commit the updated list back to the repo
+
 jobs:
   update:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Build lists
+      # v5 runs on Node 24 (v4 triggers the Node 20 deprecation warning)
+      - uses: actions/checkout@v5
+
+      - name: Build list
         run: |
-          set -euo pipefail
-          mkdir -p lists tmp
-          # Microsoft 365: Optimize category only (Microsoft's guidance for split tunnel), IPv4
-          curl -fsS "https://endpoints.office.com/endpoints/worldwide?clientrequestid=$(uuidgen)&noipv6=true" \
-            | jq -r '.[] | select(.category=="Optimize") | .ips[]?' | sort -uV > tmp/microsoft.txt
-          # Zoom: published plain-text list
-          curl -fsS https://assets.zoom.us/docs/ipranges/Zoom.txt | grep -E '^[0-9.]+/[0-9]+' | sort -uV > tmp/zoom.txt
-          # Google: all Google-owned IPv4 (broad, see notes)
-          curl -fsS https://www.gstatic.com/ipranges/goog.json \
-            | jq -r '.prefixes[].ipv4Prefix // empty' | sort -uV > tmp/google.txt
-          # Sanity check: never replace a good list with an empty or truncated one
-          for f in microsoft zoom google; do
-            n=$(wc -l < tmp/$f.txt)
-            [ "$n" -ge 5 ] || { echo "$f only has $n lines, aborting"; exit 1; }
-            mv tmp/$f.txt lists/$f.txt
-          done
+          set -euo pipefail   # Stop on any error, unset variable or failed pipe
+          mkdir -p lists
+          out=$(mktemp)        # Build in a temp file so a failure never leaves a half-written list
+
+          # --- Microsoft source -------------------------------------------------
+          # Official M365 endpoints web service. clientrequestid just needs to be
+          # any GUID; noipv6=true because the VPN exclude list is IPv4 only.
+          ms_json=$(curl -fsS "https://endpoints.office.com/endpoints/worldwide?clientrequestid=$(uuidgen)&noipv6=true")
+
+          # 1. Optimize: highest-volume, latency-sensitive, Microsoft-dedicated.
+          ms_opt=$(jq -r '.[] | select(.category=="Optimize") | .ips[]?' <<<"$ms_json" | sort -uV)
+
+          # 2. Allow: Microsoft-dedicated but less latency-sensitive (includes
+          #    Entra ID / login.microsoftonline.com). URL-only entries have no
+          #    .ips and are skipped automatically by .ips[]?
+          #    Ranges already listed under Optimize are removed to avoid duplicates.
+          ms_allow=$(jq -r '.[] | select(.category=="Allow") | .ips[]?' <<<"$ms_json" \
+            | sort -uV | comm -23 - <(sort -u <<<"$ms_opt") | sort -uV)
+
+          # --- Zoom source --------------------------------------------------------
+          # 3. Meetings-only list (excludes Zoom Phone, Contact Center, etc.).
+          #    grep keeps only CIDR lines in case Zoom adds headers or blank lines.
+          zoom=$(curl -fsS https://assets.zoom.us/docs/ipranges/ZoomMeetings.txt \
+            | grep -E '^[0-9.]+/[0-9]+' | sort -uV)
+
+          # --- Google Meet (static) ---------------------------------------------
+          # 4. No machine-readable feed exists. Source: Google Workspace Admin Help,
+          #    "Prepare your network for Meet". Verify periodically (see header).
+          meet=$'74.125.247.128/32\n74.125.250.0/24\n142.250.82.0/24'
+
+          # --- Sanity checks ----------------------------------------------------
+          # Fail rather than publish an empty or truncated list. Thresholds are
+          # deliberately low; they only catch a broken or empty download.
+          [ "$(grep -c . <<<"$ms_opt")"   -ge 5 ] || { echo "Microsoft Optimize list too short"; exit 1; }
+          [ "$(grep -c . <<<"$ms_allow")" -ge 5 ] || { echo "Microsoft Allow list too short"; exit 1; }
+          [ "$(grep -c . <<<"$zoom")"     -ge 5 ] || { echo "Zoom list too short"; exit 1; }
+
+          # --- Write annotated output -------------------------------------------
+          # No timestamp in the file on purpose: the file only changes (and only
+          # gets committed) when an IP range actually changes.
+          {
+            echo "# VPN split-tunnel EXCLUDE list - generated by GitHub Actions. Do not edit by hand."
+            echo "# See .github/workflows for sources and maintenance notes."
+            echo "# --- 1. Microsoft 365 Optimize (endpoints.office.com) ---"
+            echo "$ms_opt"
+            echo "# --- 2. Microsoft 365 Allow (endpoints.office.com, excl. Optimize dupes) ---"
+            echo "$ms_allow"
+            echo "# --- 3. Zoom Meetings (assets.zoom.us/docs/ipranges/ZoomMeetings.txt) ---"
+            echo "$zoom"
+            echo "# --- 4. Google Meet media (static; Google Meet network prep doc) ---"
+            echo "$meet"
+          } > "$out"
+          mv "$out" lists/split-exclude.txt
+
       - name: Commit if changed
         run: |
           git config user.name "ip-list-bot"
           git config user.email "actions@users.noreply.github.com"
           git add lists/
-          git diff --cached --quiet || git commit -m "Update IP lists $(date -u +%F)"
-          git push
+          # Commit only when the list contents actually changed
+          if git diff --cached --quiet; then
+            echo "No IP changes; nothing to commit."
+          else
+            git commit -m "Update split-exclude list $(date -u +%F)"
+            git push
+          fi
