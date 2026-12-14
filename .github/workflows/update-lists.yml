@@ -43,7 +43,7 @@ name: Update split-tunnel IP list
 
 on:
   schedule:
-    - cron: '17 9 * * *'   # Daily 09:17 UTC = 03:17 Saskatchewan (no DST)
+    - cron: '15 6 * * *'   # Daily UTC
   workflow_dispatch: {}      # Allows manual runs from the Actions tab
 
 permissions:
