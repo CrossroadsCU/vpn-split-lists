@@ -118,5 +118,7 @@ jobs:
             echo "No IP changes; nothing to commit."
           else
             git commit -m "Update split-exclude list $(date -u +%F)"
+            # Rebase onto anything pushed while this run was working, then push
+            git pull --rebase origin main
             git push
           fi
